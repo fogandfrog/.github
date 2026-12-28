@@ -1,0 +1,47 @@
+name: Artifact retention
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - '.github/workflows/**'
+
+permissions:
+  contents: read
+
+jobs:
+  retention:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows
+          sparse-checkout-cone-mode: false
+      - name: Check artifact and Docker record retention
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          failed=0
+          for file in .github/workflows/*.{yml,yaml}; do
+            errors=$(yq -o=json '.' "$file" | jq -r '
+              def explicit: tostring | test("^[1-9][0-9]*$|^\\$\\{\\{.+\\}\\}$");
+              . as $workflow | .jobs | to_entries[] |
+              .key as $job | .value as $config | $config.steps[]? |
+              ((.uses // "") | ascii_downcase) as $action |
+              if ($action | startswith("actions/upload-artifact@")) then
+                select(.with["retention-days"] | explicit | not) |
+                "\($job) — set retention-days for \($action)"
+              elif ($action | test("^docker/(build-push-action|bake-action)@")) then
+                (($workflow.env // {}) + ($config.env // {}) + (.env // {})) as $env |
+                select(($env.DOCKER_BUILD_RECORD_UPLOAD | tostring | ascii_downcase) != "false") |
+                select($env.DOCKER_BUILD_RECORD_RETENTION_DAYS | explicit | not) |
+                "\($job) — set DOCKER_BUILD_RECORD_RETENTION_DAYS or disable build records"
+              else empty end')
+            if [[ -n "$errors" ]]; then
+              printf '%s: %q\n' "$file" "$errors"
+              failed=1
+            fi
+          done
+          exit "$failed"
